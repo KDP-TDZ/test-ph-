@@ -81,16 +81,27 @@ import {
 } from './modelRouter.js';
 import {
   callGroqChatCompletion,
+  GROQ_RESCUE_MODEL_FAST,
   GROQ_VISION_MODEL,
   isGroqConfigured,
   isGroqModelId,
 } from './groqProvider.js';
 import {
   callCloudflareChatCompletion,
+  CF_RESCUE_MODEL_FAST,
+  CF_RESCUE_MODEL_STRONG,
   CF_VISION_MODEL,
   isCloudflareConfigured,
   isCloudflareModelId,
 } from './cloudflareProvider.js';
+import {
+  callMistralChatCompletion,
+  isMistralConfigured,
+  isMistralModelId,
+  MISTRAL_FAST_MODEL,
+  MISTRAL_PRIMARY_MODEL,
+  MISTRAL_VISION_MODEL,
+} from './mistralProvider.js';
 import {
   isGeminiConfigured,
   resolveScopedEnvApiKey,
@@ -432,6 +443,31 @@ async function generateJsonWithProviderDetailed<T>(params: {
     };
   }
 
+  if (isMistralModelId(params.modelId)) {
+    const resp = await callWithTimeout(
+      (signal) =>
+        callMistralChatCompletion({
+          modelId: params.modelId,
+          prompt: params.prompt,
+          jsonMode: true,
+          jsonSchemaHint: params.groqSchemaHint,
+          maxOutputTokens: params.maxOutputTokens,
+          temperature: params.temperature ?? 0,
+          seed: params.seed,
+          strictModelLock: params.strictModelLock,
+          apiKeyOverride: resolveScopedEnvApiKey('mistral', params.apiKeyScope),
+          signal,
+        }),
+      params.timeoutMs
+    );
+    accumulateRawTokens(params.tokensOut, resp);
+    return {
+      data: parseOutput(resp.text),
+      resolvedModel: resp.resolvedModel || params.modelId,
+      ...(resp.systemFingerprint ? { systemFingerprint: resp.systemFingerprint } : {}),
+    };
+  }
+
   if (isCloudflareModelId(params.modelId)) {
     const resp = await callWithTimeout(
       (signal) =>
@@ -517,6 +553,22 @@ async function generatePlainTextWithProvider(params: {
     const resp = await callWithTimeout(
       (signal) =>
         callGroqChatCompletion({
+          modelId: params.modelId,
+          prompt: params.prompt,
+          jsonMode: false,
+          maxOutputTokens: params.maxOutputTokens,
+          signal,
+        }),
+      params.timeoutMs
+    );
+    accumulateRawTokens(params.tokensOut, resp);
+    return resp.text.trim();
+  }
+
+  if (isMistralModelId(params.modelId)) {
+    const resp = await callWithTimeout(
+      (signal) =>
+        callMistralChatCompletion({
           modelId: params.modelId,
           prompt: params.prompt,
           jsonMode: false,
@@ -782,6 +834,27 @@ export class DocumentExtractionService {
               return parseOcrResponsePayload(response.text || '');
             };
 
+            const runMistralVision = async () => {
+              const resp = await callWithTimeout(
+                (signal) =>
+                  callMistralChatCompletion({
+                    modelId: isMistralModelId(modelId) ? modelId : MISTRAL_VISION_MODEL,
+                    prompt: ocrPrompt,
+                    images: [{ mimeType: file.mimeType, base64 }],
+                    jsonMode: true,
+                    jsonSchemaHint: jsonHint,
+                    maxOutputTokens: 2048,
+                    temperature: 0,
+                    seed: DETERMINISTIC_GRADING_SEED,
+                    apiKeyOverride: resolveScopedEnvApiKey('mistral', { stage: 'quet', slot: 1 }),
+                    signal,
+                  }),
+                OCR_FAST_TIMEOUT_MS
+              );
+              accumulateRawTokens(tokensOut, resp);
+              return parseOcrResponsePayload(resp.text || '');
+            };
+
             const visionOrder: Array<{
               name: string;
               enabled: boolean;
@@ -789,20 +862,30 @@ export class DocumentExtractionService {
             }> = isGroqModelId(modelId)
               ? [
                   { name: 'Groq', enabled: isGroqConfigured(), run: runGroqVision },
-                  { name: 'Gemini', enabled: isGeminiConfigured(), run: runGeminiVision },
                   { name: 'Cloudflare', enabled: isCloudflareConfigured(), run: runCloudflareVision },
+                  { name: 'Mistral', enabled: isMistralConfigured(), run: runMistralVision },
+                  { name: 'Gemini', enabled: isGeminiConfigured(), run: runGeminiVision },
                 ]
               : isCloudflareModelId(modelId)
                 ? [
                     { name: 'Cloudflare', enabled: isCloudflareConfigured(), run: runCloudflareVision },
                     { name: 'Groq', enabled: isGroqConfigured(), run: runGroqVision },
+                    { name: 'Mistral', enabled: isMistralConfigured(), run: runMistralVision },
                     { name: 'Gemini', enabled: isGeminiConfigured(), run: runGeminiVision },
                   ]
-                : [
-                    { name: 'Gemini', enabled: isGeminiConfigured(), run: runGeminiVision },
-                    { name: 'Groq', enabled: isGroqConfigured(), run: runGroqVision },
-                    { name: 'Cloudflare', enabled: isCloudflareConfigured(), run: runCloudflareVision },
-                  ];
+                : isMistralModelId(modelId)
+                  ? [
+                      { name: 'Mistral', enabled: isMistralConfigured(), run: runMistralVision },
+                      { name: 'Groq', enabled: isGroqConfigured(), run: runGroqVision },
+                      { name: 'Cloudflare', enabled: isCloudflareConfigured(), run: runCloudflareVision },
+                      { name: 'Gemini', enabled: isGeminiConfigured(), run: runGeminiVision },
+                    ]
+                  : [
+                      { name: 'Groq', enabled: isGroqConfigured(), run: runGroqVision },
+                      { name: 'Cloudflare', enabled: isCloudflareConfigured(), run: runCloudflareVision },
+                      { name: 'Mistral', enabled: isMistralConfigured(), run: runMistralVision },
+                      { name: 'Gemini', enabled: isGeminiConfigured(), run: runGeminiVision },
+                    ];
 
             let firstVisionError: unknown = null;
             const errorSummary: string[] = [];
@@ -929,7 +1012,12 @@ export class DocumentExtractionService {
             secondPassHash,
             pageCount: sortedResults.length,
           },
-          runWithModel: async (modelId) => {
+          runWithModel: async (routedModelId) => {
+            const modelId = isCloudflareConfigured()
+              ? CF_VISION_MODEL
+              : isMistralConfigured()
+                ? MISTRAL_VISION_MODEL
+                : routedModelId;
             const attachedImages = files.slice(0, 4).map((f) => ({
               mimeType: f.mimeType,
               base64: f.buffer.toString('base64'),
@@ -948,6 +1036,29 @@ export class DocumentExtractionService {
                     temperature: 0,
                     seed: DETERMINISTIC_GRADING_SEED,
                     apiKeyOverride: resolveScopedEnvApiKey('groq', { stage: 'quet', slot: 2 }),
+                    signal,
+                  }),
+                OCR_FAST_TIMEOUT_MS
+              );
+              accumulateRawTokens(tokensOut, resp);
+              return safeParseModelJson<{
+                pages?: Array<{ pageNumber: number; rawText?: string; ocrConfidence?: number }>;
+              }>(resp.text || '', '{"pages":[]}');
+            }
+
+            if (isMistralModelId(modelId)) {
+              const resp = await callWithTimeout(
+                (signal) =>
+                  callMistralChatCompletion({
+                    modelId,
+                    prompt: secondPassPrompt,
+                    images: attachedImages.length > 0 ? attachedImages : undefined,
+                    jsonMode: true,
+                    jsonSchemaHint: secondPassJsonHint,
+                    maxOutputTokens: 4096,
+                    temperature: 0,
+                    seed: DETERMINISTIC_GRADING_SEED,
+                    apiKeyOverride: resolveScopedEnvApiKey('mistral', { stage: 'quet', slot: 2 }),
                     signal,
                   }),
                 OCR_FAST_TIMEOUT_MS
@@ -1507,7 +1618,7 @@ export class KnowledgeAnalysisService {
       scope,
       referenceChunks,
       enableWebGrounding,
-      strictModelLock = true,
+      strictModelLock = false,
       ocrConfirmed = false,
       ocrTextHash: providedOcrTextHash,
       tokensOut,
@@ -1926,12 +2037,29 @@ export class KnowledgeAnalysisService {
             enableWebGrounding: Boolean(enableWebGrounding),
             ocrConfirmed,
           },
-          runWithModel: async (modelId) =>
-            generateJsonWithProviderDetailed<RawKnowledgeEvalResult>({
-              modelId,
+          runWithModel: async (routedModelId) => {
+            // Prioritize Mistral + Cloudflare + Groq (avoiding Gemini):
+            // Part 1 prefers Mistral -> routedModel -> Cloudflare -> Groq
+            // Part 2 (long text) spreads to a DIFFERENT provider (Cloudflare -> Groq -> Mistral)
+            const effectiveGradeModel =
+              part.partIndex === 1
+                ? isMistralConfigured()
+                  ? MISTRAL_PRIMARY_MODEL
+                  : routedModelId
+                : isCloudflareConfigured()
+                  ? CF_RESCUE_MODEL_STRONG
+                  : isGroqConfigured()
+                    ? isGroqModelId(routedModelId) && routedModelId !== GROQ_RESCUE_MODEL_FAST
+                      ? GROQ_RESCUE_MODEL_FAST
+                      : 'groq:openai/gpt-oss-120b'
+                    : isMistralConfigured()
+                      ? MISTRAL_PRIMARY_MODEL
+                      : routedModelId;
+            return generateJsonWithProviderDetailed<RawKnowledgeEvalResult>({
+              modelId: effectiveGradeModel,
               prompt: partPrompt,
-              thinkingTier: part.pageNumbers.length <= 2 && part.charCount <= 3500 ? 'low' : 'medium',
-              maxOutputTokens: part.pageNumbers.length <= 2 && fixedRubric.criteria.length <= 10 ? 4096 : 7168,
+              thinkingTier: apiPlan.isLongText ? 'medium' : part.pageNumbers.length <= 2 && part.charCount <= 3500 ? 'low' : 'medium',
+              maxOutputTokens: apiPlan.isLongText ? 7168 : part.pageNumbers.length <= 2 && fixedRubric.criteria.length <= 10 ? 4096 : 7168,
               timeoutMs: 32_000,
               temperature: 0,
               seed: DETERMINISTIC_GRADING_SEED,
@@ -1942,7 +2070,8 @@ export class KnowledgeAnalysisService {
               fallbackJson: '{"claims":[],"coverageItems":[],"strengths":[],"weaknesses":[],"suggestions":[]}',
               groqSchemaHint: gradingGroqSchemaHint,
               geminiSchema: gradingGeminiSchema,
-            }),
+            });
+          },
         });
       })
     );
@@ -2230,12 +2359,47 @@ export class KnowledgeAnalysisService {
                 totalVerifyBatches: verifyBatches.length,
                 verifyPromptHash,
               },
-              runWithModel: async (modelId) =>
-                generateJsonWithProviderDetailed<{ adjustments?: VerificationAdjustment[] }>({
-                  modelId,
+              runWithModel: async (routedModelId) => {
+                // Cross-provider verification rule: do NOT use the same provider that graded this part
+                const getProviderKind = (m: string): 'mistral' | 'cloudflare' | 'groq' | 'gemini' =>
+                  isMistralModelId(m)
+                    ? 'mistral'
+                    : isCloudflareModelId(m)
+                      ? 'cloudflare'
+                      : isGroqModelId(m)
+                        ? 'groq'
+                        : 'gemini';
+                const gradedModelForPart =
+                  routedPartResults[Math.min(batchIdx, routedPartResults.length - 1)]?.actualModel ||
+                  routedResult.actualModel;
+                const gradedProvider = getProviderKind(gradedModelForPart);
+
+                // Candidate verify models in priority order across Groq, Cloudflare, Mistral (skipping the grading provider)
+                const verifyCandidates: Array<{ provider: 'groq' | 'cloudflare' | 'mistral'; enabled: boolean; model: string }> =
+                  batchIdx === 0
+                    ? [
+                        { provider: 'groq', enabled: isGroqConfigured(), model: GROQ_RESCUE_MODEL_FAST },
+                        { provider: 'cloudflare', enabled: isCloudflareConfigured(), model: CF_RESCUE_MODEL_FAST },
+                        { provider: 'mistral', enabled: isMistralConfigured(), model: MISTRAL_FAST_MODEL },
+                      ]
+                    : [
+                        { provider: 'groq', enabled: isGroqConfigured(), model: GROQ_VISION_MODEL },
+                        { provider: 'mistral', enabled: isMistralConfigured(), model: MISTRAL_FAST_MODEL },
+                        { provider: 'cloudflare', enabled: isCloudflareConfigured(), model: CF_RESCUE_MODEL_FAST },
+                      ];
+
+                const crossProviderPick = verifyCandidates.find(
+                  (c) => c.enabled && c.provider !== gradedProvider
+                );
+                const anyEnabledPick = verifyCandidates.find((c) => c.enabled);
+                const effectiveVerifyModel =
+                  crossProviderPick?.model || anyEnabledPick?.model || routedModelId;
+
+                return generateJsonWithProviderDetailed<{ adjustments?: VerificationAdjustment[] }>({
+                  modelId: effectiveVerifyModel,
                   prompt: verifyPrompt,
-                  thinkingTier: 'low',
-                  maxOutputTokens: 2048,
+                  thinkingTier: apiPlan.isLongText ? 'medium' : 'low',
+                  maxOutputTokens: apiPlan.isLongText ? 3072 : 2048,
                   timeoutMs: 24_000,
                   temperature: 0,
                   seed: DETERMINISTIC_GRADING_SEED,
@@ -2245,7 +2409,8 @@ export class KnowledgeAnalysisService {
                   fallbackJson: '{"adjustments":[]}',
                   groqSchemaHint: verifyGroqSchemaHint,
                   geminiSchema: verifyGeminiSchema,
-                }),
+                });
+              },
             });
 
             return Array.isArray(verifyRes.data?.adjustments) ? verifyRes.data.adjustments : [];

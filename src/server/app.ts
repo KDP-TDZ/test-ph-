@@ -821,7 +821,7 @@ export function createApiApp(): express.Express {
         scope: scope || '',
         referenceChunks: referenceChunks || [],
         enableWebGrounding: enableWebGrounding === true,
-        strictModelLock: strictModelLock !== false,
+        strictModelLock: strictModelLock === true,
         ocrConfirmed: ocrConfirmed === true,
         ...(typeof ocrTextHash === 'string' && ocrTextHash.trim()
           ? { ocrTextHash: ocrTextHash.trim().slice(0, 64) }

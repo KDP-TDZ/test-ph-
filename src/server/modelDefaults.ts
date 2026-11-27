@@ -3,7 +3,7 @@ import type { AiTaskType, TaskModelConfig } from '../core/types.js';
 export interface ModelCatalogItem {
   modelId: string;
   displayName: string;
-  provider: 'gemini' | 'groq' | 'cloudflare';
+  provider: 'gemini' | 'groq' | 'cloudflare' | 'mistral';
   tier: 'free';
   strengths: string;
   supportsMultimodal: boolean;
@@ -11,6 +11,26 @@ export interface ModelCatalogItem {
 }
 
 export const MODEL_CATALOG: ModelCatalogItem[] = [
+  {
+    modelId: 'mistral:mistral-small-latest',
+    displayName: 'Mistral · Small 4 (Chấm bài dài 256K Free)',
+    provider: 'mistral',
+    tier: 'free',
+    strengths:
+      'Context 256K, không bị bóp 8K TPM như Groq — tối ưu làm tầng Chấm chính (và hỗ trợ ảnh Vision khi cần).',
+    supportsMultimodal: true,
+    supportsGoogleSearch: false,
+  },
+  {
+    modelId: 'mistral:ministral-8b-latest',
+    displayName: 'Mistral · Ministral 3 8B (Dò lại nhanh Free)',
+    provider: 'mistral',
+    tier: 'free',
+    strengths:
+      'Gọn, nhanh, context 256K — phù hợp dò lại kết quả chấm và tác vụ phụ trên gói Free.',
+    supportsMultimodal: true,
+    supportsGoogleSearch: false,
+  },
   {
     modelId: 'groq:openai/gpt-oss-120b',
     displayName: 'Groq · GPT-OSS 120B (Ưu tiên #1 · Siêu nhanh Free)',
@@ -84,40 +104,42 @@ export const MODEL_CATALOG: ModelCatalogItem[] = [
 ];
 
 export const UNIFIED_PRIMARY_MODEL = 'groq:openai/gpt-oss-120b';
-export const UNIFIED_FALLBACK_MODEL = 'groq:qwen/qwen3.8-27b';
+export const UNIFIED_FALLBACK_MODEL = 'groq:openai/gpt-oss-20b';
 
+// Split across Groq's 3 independent Free 8K-TPM buckets (qwen3.8-27b, gpt-oss-120b, gpt-oss-20b)
+// with Cloudflare Workers AI (10,000 Neurons/day Free) as second-pass & rescue tier.
 export const DEFAULT_TASK_MODELS: Record<AiTaskType, TaskModelConfig> = {
   subject_classification: {
-    defaultModel: UNIFIED_PRIMARY_MODEL,
-    fallbackModel: UNIFIED_FALLBACK_MODEL,
+    defaultModel: 'groq:openai/gpt-oss-20b',
+    fallbackModel: 'cf:@cf/meta/llama-3.1-8b-instruct-fast',
     enableFallback: true,
     oneTimeOverrideModel: null,
     promptVersion: 'v3.2',
   },
   curriculum_extraction: {
-    defaultModel: UNIFIED_PRIMARY_MODEL,
-    fallbackModel: UNIFIED_FALLBACK_MODEL,
+    defaultModel: 'groq:qwen/qwen3.8-27b',
+    fallbackModel: 'cf:@cf/qwen/qwen3.8-27b',
     enableFallback: true,
     oneTimeOverrideModel: null,
     promptVersion: 'v3.2',
   },
   knowledge_analysis: {
-    defaultModel: UNIFIED_PRIMARY_MODEL,
-    fallbackModel: UNIFIED_FALLBACK_MODEL,
+    defaultModel: 'mistral:mistral-small-latest',
+    fallbackModel: 'cf:@cf/meta/llama-3.3-70b-instruct-fp8-fast',
     enableFallback: true,
     oneTimeOverrideModel: null,
     promptVersion: 'v4.1_semantic_inline_deterministic',
   },
   completeness_analysis: {
-    defaultModel: UNIFIED_PRIMARY_MODEL,
-    fallbackModel: UNIFIED_FALLBACK_MODEL,
+    defaultModel: 'groq:openai/gpt-oss-120b',
+    fallbackModel: 'cf:@cf/meta/llama-3.3-70b-instruct-fp8-fast',
     enableFallback: true,
     oneTimeOverrideModel: null,
     promptVersion: 'v3.2',
   },
   claim_validation: {
-    defaultModel: UNIFIED_PRIMARY_MODEL,
-    fallbackModel: UNIFIED_FALLBACK_MODEL,
+    defaultModel: 'groq:openai/gpt-oss-20b',
+    fallbackModel: 'cf:@cf/meta/llama-3.1-8b-instruct-fast',
     enableFallback: true,
     oneTimeOverrideModel: null,
     promptVersion: 'v3.2',

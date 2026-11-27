@@ -26,6 +26,13 @@ import {
   isCloudflareModelId,
 } from './cloudflareProvider.js';
 import {
+  callMistralChatCompletion,
+  isMistralConfigured,
+  isMistralModelId,
+  MISTRAL_FAST_MODEL,
+  MISTRAL_PRIMARY_MODEL,
+} from './mistralProvider.js';
+import {
   DEFAULT_TASK_MODELS,
   MODEL_CATALOG,
   type ModelCatalogItem,
@@ -199,7 +206,7 @@ export const GEMINI_FALLBACK_CANDIDATES = [
 
 export function sanitizeGeminiModelId(modelId: string): string {
   const trimmed = (modelId || '').trim();
-  if (!trimmed || isGroqModelId(trimmed) || isCloudflareModelId(trimmed)) {
+  if (!trimmed || isGroqModelId(trimmed) || isCloudflareModelId(trimmed) || isMistralModelId(trimmed)) {
     return 'gemini-2.5-flash';
   }
   return trimmed.startsWith('models/') ? trimmed.slice('models/'.length) : trimmed;
@@ -521,6 +528,7 @@ export interface ResolvedModelDecision {
 export function isModelProviderConfigured(modelId: string): boolean {
   if (isGroqModelId(modelId)) return isGroqConfigured();
   if (isCloudflareModelId(modelId)) return isCloudflareConfigured();
+  if (isMistralModelId(modelId)) return isMistralConfigured();
   return isGeminiConfigured();
 }
 
@@ -536,6 +544,18 @@ function pickConfiguredProviderModel(
   if (isModelProviderConfigured(activeModel) && activeModel !== excludeModel) {
     return activeModel;
   }
+  if (isMistralConfigured()) {
+    const mistralPrimary =
+      taskType === 'knowledge_analysis' || taskType === 'completeness_analysis'
+        ? MISTRAL_PRIMARY_MODEL
+        : MISTRAL_FAST_MODEL;
+    if (mistralPrimary !== excludeModel) return mistralPrimary;
+  }
+  if (isCloudflareConfigured()) {
+    const cfPrimary = defaultCloudflareRescueModelForTask(taskType);
+    if (cfPrimary !== excludeModel) return cfPrimary;
+    return cfPrimary === CF_RESCUE_MODEL_STRONG ? CF_RESCUE_MODEL_FAST : CF_RESCUE_MODEL_STRONG;
+  }
   if (isGroqConfigured()) {
     const groqPrimary = defaultGroqRescueModelForTask(taskType);
     if (groqPrimary !== excludeModel) return groqPrimary;
@@ -547,11 +567,6 @@ function pickConfiguredProviderModel(
     const geminiPrimary = 'gemini-2.5-flash';
     if (geminiPrimary !== excludeModel) return geminiPrimary;
     return 'gemini-3.1-flash-lite-preview';
-  }
-  if (isCloudflareConfigured()) {
-    const cfPrimary = defaultCloudflareRescueModelForTask(taskType);
-    if (cfPrimary !== excludeModel) return cfPrimary;
-    return cfPrimary === CF_RESCUE_MODEL_STRONG ? CF_RESCUE_MODEL_FAST : CF_RESCUE_MODEL_STRONG;
   }
   return preferredModel;
 }
@@ -762,7 +777,9 @@ export async function executeRoutedAiTask<T>(params: {
             ? 'GROQ_API_KEY_UNCONFIGURED'
             : isCloudflareModelId(requestedModel)
               ? 'CLOUDFLARE_CREDENTIALS_UNCONFIGURED'
-              : 'GEMINI_API_KEY_UNCONFIGURED'
+              : isMistralModelId(requestedModel)
+                ? 'MISTRAL_API_KEY_UNCONFIGURED'
+                : 'GEMINI_API_KEY_UNCONFIGURED'
         );
       }
       // When fallback is active, retry primary 0 times so 429/503 transitions immediately to fallback within Vercel's 60s budget
@@ -853,10 +870,34 @@ export async function executeRoutedAiTask<T>(params: {
         }
       }
 
-      // Cross-provider rescue hop 3 (Gemini): if Groq/Cloudflare failed and Gemini API Key is configured
-      const isPrimaryGemini = !isGroqModelId(requestedModel) && !isCloudflareModelId(requestedModel);
+      // Cross-provider rescue hop 2.5 (Mistral AI Free): if primary + fallback (+ Groq/Cloudflare) failed
+      const mistralRescueModel =
+        taskType === 'knowledge_analysis' || taskType === 'completeness_analysis'
+          ? MISTRAL_PRIMARY_MODEL
+          : MISTRAL_FAST_MODEL;
+      const canMistralRescue =
+        allowGroqRescue &&
+        isMistralConfigured() &&
+        !isMistralModelId(requestedModel) &&
+        !(canFallback && isMistralModelId(decision.fallbackModelId));
+
+      if (canMistralRescue) {
+        try {
+          const misResult = await withExponentialBackoff(() => runWithModel(mistralRescueModel), 1);
+          return finalizeSuccess(misResult, mistralRescueModel, true, start);
+        } catch (misErr) {
+          lastErr = misErr;
+        }
+      }
+
+      // Cross-provider rescue hop 3 (Gemini): only if configured and Groq/Cloudflare/Mistral all failed
+      const isPrimaryGemini =
+        !isGroqModelId(requestedModel) && !isCloudflareModelId(requestedModel) && !isMistralModelId(requestedModel);
       const isFallbackGemini =
-        canFallback && !isGroqModelId(decision.fallbackModelId) && !isCloudflareModelId(decision.fallbackModelId);
+        canFallback &&
+        !isGroqModelId(decision.fallbackModelId) &&
+        !isCloudflareModelId(decision.fallbackModelId) &&
+        !isMistralModelId(decision.fallbackModelId);
       const canGeminiRescue = isGeminiConfigured() && !isPrimaryGemini && !isFallbackGemini;
 
       if (canGeminiRescue) {
@@ -942,6 +983,36 @@ export async function testModelConnectivity(modelId: string): Promise<{
         latencyMs: Date.now() - start,
         message: text
           ? `Model ${resolvedLabel} (Groq Cloud Free) hoạt động bình thường (${Date.now() - start}ms)${visionHint}.`
+          : `Model ${modelId} trả về nội dung rỗng.`,
+      };
+    }
+
+    if (isMistralModelId(modelId)) {
+      if (!isMistralConfigured()) {
+        return {
+          ok: false,
+          modelId,
+          latencyMs: Date.now() - start,
+          message: 'Chưa cấu hình MISTRAL_API_KEY trong biến môi trường máy chủ.',
+        };
+      }
+      const resp = await callWithTimeout(
+        (signal) =>
+          callMistralChatCompletion({
+            modelId,
+            prompt: 'Trả lời duy nhất 1 từ: OK',
+            maxOutputTokens: 64,
+            signal,
+          }),
+        15_000
+      );
+      const text = (resp.text || '').trim();
+      return {
+        ok: Boolean(text),
+        modelId: resp.resolvedModel || modelId,
+        latencyMs: Date.now() - start,
+        message: text
+          ? `Model ${resp.resolvedModel || modelId} (Mistral AI Free) hoạt động bình thường (${Date.now() - start}ms).`
           : `Model ${modelId} trả về nội dung rỗng.`,
       };
     }

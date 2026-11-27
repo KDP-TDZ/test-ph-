@@ -330,29 +330,33 @@ function readCleanEnv(name: string): string | null {
   return val;
 }
 
-function matchesProviderKeyFormat(provider: 'groq' | 'gemini', key: string): boolean {
+function matchesProviderKeyFormat(provider: 'groq' | 'gemini' | 'mistral', key: string): boolean {
   if (provider === 'groq') {
-    return !key.startsWith('AIza');
+    return key.startsWith('gsk_');
   }
-  return !key.startsWith('gsk_');
+  if (provider === 'gemini') {
+    return key.startsWith('AIza');
+  }
+  return !key.startsWith('gsk_') && !key.startsWith('AIza');
 }
 
 /**
  * Resolves an optional per-stage / per-slot API key from Vercel/server environment variables.
  * Priority:
- * 1. Provider + stage + slot: GROQ_KEY_QUET_1 / GROQ_KEY_QUET_2 / GROQ_KEY_CHAM_1 / ... (or GEMINI_KEY_*)
+ * 1. Provider + stage + slot: GROQ_KEY_QUET_1 / MISTRAL_KEY_CHAM_1 / GEMINI_KEY_*
  * 2. Short stage + slot:      KEY_QUET_1, KEY_QUET_2, KEY_CHAM_1, KEY_CHAM_2, KEY_DO_1, KEY_DO_2
- * 3. Provider + slot:         GROQ_API_KEY_1 / GROQ_API_KEY_2 (or GEMINI_API_KEY_1 / GEMINI_API_KEY_2)
+ * 3. Provider + slot:         GROQ_API_KEY_1 / _2, MISTRAL_API_KEY_1 / _2, GEMINI_API_KEY_1 / _2
  * 4. Returns undefined so caller falls back to the main Admin / env API key.
  */
 export function resolveScopedEnvApiKey(
-  provider: 'groq' | 'gemini',
+  provider: 'groq' | 'gemini' | 'mistral',
   scope?: AdaptiveApiKeyScope
 ): string | undefined {
   if (!scope) return undefined;
   const stageUpper = scope.stage.toUpperCase();
   const slotNum = scope.slot === 2 ? '2' : '1';
-  const providerPrefix = provider === 'groq' ? 'GROQ' : 'GEMINI';
+  const providerPrefix =
+    provider === 'groq' ? 'GROQ' : provider === 'mistral' ? 'MISTRAL' : 'GEMINI';
 
   const exactProviderStage = readCleanEnv(`${providerPrefix}_KEY_${stageUpper}_${slotNum}`);
   if (exactProviderStage) return exactProviderStage;
@@ -368,7 +372,7 @@ export function resolveScopedEnvApiKey(
   return undefined;
 }
 
-function getAnyScopedEnvFallbackKey(provider: 'groq' | 'gemini'): string | null {
+function getAnyScopedEnvFallbackKey(provider: 'groq' | 'gemini' | 'mistral'): string | null {
   const stages: AdaptiveApiStage[] = ['quet', 'cham', 'do'];
   const slots: AdaptiveApiSlot[] = [1, 2];
   for (const stage of stages) {
@@ -1557,6 +1561,12 @@ export function resolveActiveGroqApiKey(): string {
     return cachedGroqKey.rawKey;
   }
   return getEnvFallbackGroqKey() || '';
+}
+
+export function resolveActiveMistralApiKey(): string {
+  const direct = readCleanEnv('MISTRAL_API_KEY');
+  if (direct) return direct;
+  return getAnyScopedEnvFallbackKey('mistral') || '';
 }
 
 /**
